@@ -32,7 +32,7 @@ Solución serverless que recibe Cartas de Contenido Nacional escaneadas (PDF o J
 | Documento | Contenido |
 | --- | --- |
 | Este README | Entrega: Ruta 1, eventos de ingesta, roles, estructura de datos, linaje y costos |
-| [`adr/`](adr/) | [ADR-001](adr/ADR-001-entrada-y-almacenamiento.md) entrada y almacenamiento, [ADR-002](adr/ADR-002-procesamiento.md) procesamiento con costo a 12 meses x1 y x3, [ADR-003](adr/ADR-003-formato-curated.md) formato de curated |
+| [`adr/`](adr/) | [ADR-001](adr/ADR-001-entrada-y-almacenamiento.md) entrada y almacenamiento, [ADR-002](adr/ADR-002-procesamiento.md) procesamiento con costo a 12 meses x1 y x3, [ADR-003](adr/ADR-003-formato-curated.md) formato de curated, [ADR-004](adr/ADR-004-app-de-resultados.md) app de resultados y portal del proveedor |
 | [`evidencias/`](evidencias/) | Capturas de consola y reportes generados por los scripts ([índice](evidencias/LEEME.md)) |
 
 ## Índice de evidencias
@@ -299,6 +299,18 @@ Cost Explorer reporta con hasta 24 horas de retraso; al 18 de noviembre no muest
 | Riesgo | El OCR confunde caracteres (I0200 como 10200; UUID con un carácter de más) | El motor corrige la letra inicial solo si el código corregido existe en el catálogo; un UUID a 1 o 2 caracteres de distancia va a revisión humana |
 | Riesgo | Indisponibilidad del modelo de Bedrock | Respaldo automático con Amazon Nova Lite, probado en la corrida 1 |
 | Riesgo | La SCP del proyecto niega cualquier región distinta de us-east-2 (confirmado en el simulador de IAM) | Despliegue completo en us-east-2 |
+
+## App de resultados (proyecto final: input + Glue + Athena + app)
+
+| Paso | Servicio | Qué hace |
+| --- | --- | --- |
+| Input | S3 `raw/` vía API con URL prefirmada | Recibe la carta y el CFDI; EventBridge arranca la validación |
+| Glue | Job `cn-eq01-curar` + crawler `cn-eq01-resultados` | El job cura los CFDI a Parquet; el crawler cataloga las decisiones del motor como `crawler_resultados` |
+| Athena | Workgroup `cn-eq01` | Consultas fijas: decisiones, reglas que más fallan, proveedores, últimos expedientes y monto por mes |
+| App | Lambda + API HTTP (JWT de Cognito) + React en Amplify | Pestaña "Resultados AWS" de la app de cartas; solo el grupo `analistas` ve datos |
+| Portal del proveedor | Misma API + Lambda `src/api` + S3 con CORS | El proveedor sube su carta y su CFDI con URL prefirmada, envía y ve la decisión y los mensajes de cada hallazgo; solo ve sus propios expedientes |
+
+Stack `cn-eq01-app` ([`infra/fase6-app.yaml`](infra/fase6-app.yaml)), Lambda [`src/resultados`](src/resultados/app.py) y despliegue con [`scripts/fase6_desplegar.sh`](scripts/fase6_desplegar.sh). La justificación está en [ADR-004](adr/ADR-004-app-de-resultados.md).
 
 ## Reproducir y limpiar
 
