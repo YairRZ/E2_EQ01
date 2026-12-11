@@ -5,6 +5,10 @@ Rutas:
   POST /expedientes/{id}/enviar     -> verifica que ambos archivos existan y escribe manifest.json (dispara el flujo)
   GET  /expedientes/{id}            -> estado y resultado del expediente (DynamoDB)
 
+Control de acceso por expediente: solo quien lo creó (creado_por) puede enviarlo o consultarlo.
+El grupo de Cognito "analistas" puede consultar cualquiera y ve también la bitácora interna;
+el proveedor solo ve estado, decisión y los mensajes de cada hallazgo.
+
 El navegador / script sube los archivos DIRECTO a S3 con la URL prefirmada: la Lambda nunca recibe el binario,
 así no pagamos por transferir megas a través de Lambda ni chocamos con el límite de 10 MB de API Gateway.
 """
@@ -38,6 +42,17 @@ def _r(status, cuerpo):
 def _usuario(evento):
     claims = evento.get("requestContext", {}).get("authorizer", {}).get("jwt", {}).get("claims", {})
     return claims.get("email") or claims.get("username") or claims.get("sub", "desconocido")
+
+
+def _grupos(evento):
+    claims = evento.get("requestContext", {}).get("authorizer", {}).get("jwt", {}).get("claims", {})
+    g = claims.get("cognito:groups") or ""
+    # El autorizador JWT del API HTTP entrega la lista como texto "[a b]".
+    return set(g.strip("[]").replace(",", " ").split()) if isinstance(g, str) else set(g)
+
+
+def _es_dueno(evento, item):
+    return item.get("creado_por") == _usuario(evento)
 
 
 def crear(evento):
@@ -76,6 +91,8 @@ def enviar(evento, exp_id):
     item = TABLA.get_item(Key={"pk": f"EXP#{exp_id}", "sk": "META"}).get("Item")
     if not item:
         return _r(404, {"error": "Expediente no encontrado"})
+    if not _es_dueno(evento, item):
+        return _r(403, {"error": "Este expediente no es tuyo"})
     tamanos = {}
     for nombre, key, maximo in (("carta", item["carta_key"], MAX_CARTA), ("cfdi", item["cfdi_key"], MAX_CFDI)):
         try:
@@ -92,10 +109,35 @@ def enviar(evento, exp_id):
     return _r(202, {"expediente_id": exp_id, "mensaje": "Expediente en cola de validación"})
 
 
-def consultar(exp_id):
+def _vista_proveedor(items):
+    """Lo que el proveedor necesita para corregir su carta, sin bitácora ni datos internos."""
+    meta = next((it for it in items if it["sk"] == "META"), {})
+    res = next((it for it in items if it["sk"] == "RESULTADO"), {})
+    hallazgos = res.get("hallazgos") or "[]"
+    if isinstance(hallazgos, str):
+        hallazgos = json.loads(hallazgos)
+    return {
+        "expediente_id": meta.get("expediente_id"),
+        "estado": meta.get("estado"),
+        "decision": res.get("decision") or meta.get("decision"),
+        "creado_en": meta.get("creado_en"),
+        "actualizado_en": meta.get("actualizado_en"),
+        "evaluado_en": res.get("evaluado_en"),
+        "hallazgos": [{k: h.get(k) for k in ("regla_id", "resultado", "mensaje", "valor_esperado", "valor_observado")}
+                      for h in hallazgos],
+    }
+
+
+def consultar(evento, exp_id):
     r = TABLA.query(KeyConditionExpression="pk = :p", ExpressionAttributeValues={":p": f"EXP#{exp_id}"})
     if not r["Items"]:
         return _r(404, {"error": "Expediente no encontrado"})
+    meta = next((it for it in r["Items"] if it["sk"] == "META"), {})
+    analista = "analistas" in _grupos(evento)
+    if not analista and not _es_dueno(evento, meta):
+        return _r(403, {"error": "Este expediente no es tuyo"})
+    if not analista:
+        return _r(200, _vista_proveedor(r["Items"]))
     salida = {}
     for it in r["Items"]:
         it.pop("task_token", None)
@@ -113,5 +155,5 @@ def handler(evento, _ctx):
     if ruta == "POST /expedientes/{id}/enviar":
         return enviar(evento, exp_id)
     if ruta == "GET /expedientes/{id}":
-        return consultar(exp_id)
+        return consultar(evento, exp_id)
     return _r(404, {"error": "Ruta no encontrada"})

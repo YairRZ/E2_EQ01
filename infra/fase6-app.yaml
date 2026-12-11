@@ -1,0 +1,416 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  E2_EQ01 Fase 6 - App de resultados y portal del proveedor. Crawler de Glue sobre raw/resultados/ (decisiones del motor),
+  API HTTP con JWT de Cognito que corre consultas fijas en Athena, cliente web de Cognito y grupo analistas.
+  Stack aparte: no modifica cn-eq01-base, cn-eq01-ingesta ni cn-eq01-curado.
+
+Metadata:
+  com.aws.cloudformation.Context:
+    arch: "S3 raw/resultados -> Glue Crawler -> Catalogo -> Athena <- Lambda <- API HTTP (JWT) <- App React en Amplify"
+    must:
+      - "Solo us-east-2. Importa lago, CMK, base de Glue, workgroup y user pool de los stacks anteriores."
+      - "La app nunca envia SQL: la Lambda solo ejecuta consultas fijas por nombre."
+      - "El crawler escribe tablas con prefijo crawler_ para no tocar las tablas con proyeccion de particiones."
+      - "Cliente web de Cognito sin secreto y con SRP."
+      - "Portal: misma Lambda src/api que la Fase 3; cada proveedor solo envia y consulta sus expedientes."
+    ref:
+      - "E2_EQ01/adr/ADR-004-app-de-resultados.md"
+
+Parameters:
+  Proyecto:
+    Type: String
+    Default: cn-eq01
+    AllowedPattern: "^[a-z0-9-]{3,20}$"
+  HashResultados:
+    Type: String
+    AllowedPattern: "^[a-f0-9]{12}$"
+    Description: 12 caracteres del SHA-256 del zip de src/resultados. Lo calcula el script de despliegue.
+  OrigenesWeb:
+    Type: CommaDelimitedList
+    Default: "http://localhost:5173"
+    Description: Origenes permitidos por CORS (URL de Amplify y, para desarrollo, localhost).
+  HashPortal:
+    Type: String
+    AllowedPattern: "^[a-f0-9]{12}$"
+    Description: 12 caracteres del SHA-256 del zip de src/api (portal del proveedor).
+  HorarioCrawler:
+    Type: String
+    Default: "cron(15 7 * * ? *)"
+    Description: Corrida diaria del crawler (07:15 UTC, despues del job de curado de las 07:00).
+
+Resources:
+  # ---------- Cognito: cliente web y grupo de analistas en el user pool existente ----------
+  ClienteWeb:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      UserPoolId: { Fn::ImportValue: !Sub "${Proyecto}-user-pool" }
+      ClientName: !Sub "${Proyecto}-app-web"
+      GenerateSecret: false
+      ExplicitAuthFlows:
+        - ALLOW_USER_SRP_AUTH
+        - ALLOW_REFRESH_TOKEN_AUTH
+      PreventUserExistenceErrors: ENABLED
+      EnableTokenRevocation: true
+      AccessTokenValidity: 1
+      IdTokenValidity: 1
+      RefreshTokenValidity: 1
+      TokenValidityUnits:
+        AccessToken: hours
+        IdToken: hours
+        RefreshToken: days
+
+  GrupoAnalistas:
+    Type: AWS::Cognito::UserPoolGroup
+    Properties:
+      UserPoolId: { Fn::ImportValue: !Sub "${Proyecto}-user-pool" }
+      GroupName: analistas
+      Description: Pueden ver los resultados de Athena en la app
+
+  GrupoProveedores:
+    Type: AWS::Cognito::UserPoolGroup
+    Properties:
+      UserPoolId: { Fn::ImportValue: !Sub "${Proyecto}-user-pool" }
+      GroupName: proveedores
+      Description: Proveedores que suben su carta y su CFDI desde el portal
+
+  # ---------- Glue Crawler sobre las decisiones del motor ----------
+  RolCrawler:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${Proyecto}-glue-crawler"
+      Description: Rol del crawler que cataloga raw/resultados/
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: glue.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+      ManagedPolicyArns:
+        - !Sub "arn:${AWS::Partition}:iam::aws:policy/service-role/AWSGlueServiceRole"
+      Policies:
+        - PolicyName: leer-resultados
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: s3:ListBucket
+                Resource: { Fn::ImportValue: !Sub "${Proyecto}-bucket-lago-arn" }
+                Condition:
+                  StringLike:
+                    s3:prefix: ["raw/resultados/*", "raw/resultados/"]
+              - Effect: Allow
+                Action: s3:GetObject
+                Resource:
+                  Fn::Sub:
+                    - "${BucketArn}/raw/resultados/*"
+                    - BucketArn: { Fn::ImportValue: !Sub "${Proyecto}-bucket-lago-arn" }
+              - Effect: Allow
+                Action: kms:Decrypt
+                Resource: { Fn::ImportValue: !Sub "${Proyecto}-kms-arn" }
+                Condition:
+                  StringEquals:
+                    kms:ViaService: !Sub "s3.${AWS::Region}.amazonaws.com"
+
+  CrawlerResultados:
+    Type: AWS::Glue::Crawler
+    Properties:
+      Name: !Sub "${Proyecto}-resultados"
+      Description: Cataloga las decisiones del motor de reglas (JSON) como crawler_resultados
+      Role: !GetAtt RolCrawler.Arn
+      DatabaseName: { Fn::ImportValue: !Sub "${Proyecto}-glue-db" }
+      TablePrefix: crawler_
+      Targets:
+        S3Targets:
+          - Path: !Sub
+              - "s3://${Bucket}/raw/resultados/"
+              - Bucket: { Fn::ImportValue: !Sub "${Proyecto}-bucket-lago" }
+      SchemaChangePolicy:
+        UpdateBehavior: UPDATE_IN_DATABASE
+        DeleteBehavior: LOG
+      RecrawlPolicy:
+        RecrawlBehavior: CRAWL_EVERYTHING
+      Configuration: '{"Version":1.0,"Grouping":{"TableGroupingPolicy":"CombineCompatibleSchemas"},"CrawlerOutput":{"Tables":{"AddOrUpdateBehavior":"MergeNewColumns"}}}'
+      Schedule:
+        ScheduleExpression: !Ref HorarioCrawler
+      Tags:
+        proyecto: !Ref Proyecto
+
+  # ---------- Lambda que consulta Athena ----------
+  LogResultados:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${AWS::StackName}-resultados"
+      RetentionInDays: 14
+
+  RolResultados:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: athena-solo-lectura
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: logs:CreateLogStream
+                Resource: !GetAtt LogResultados.Arn
+              - Effect: Allow
+                Action: logs:PutLogEvents
+                Resource: !Sub "${LogResultados.Arn}:*"
+              - Sid: AthenaSoloEnElWorkgroup
+                Effect: Allow
+                Action: [athena:StartQueryExecution, athena:GetQueryExecution, athena:GetQueryResults, athena:StopQueryExecution]
+                Resource:
+                  Fn::Sub:
+                    - "arn:${AWS::Partition}:athena:${AWS::Region}:${AWS::AccountId}:workgroup/${Wg}"
+                    - Wg: { Fn::ImportValue: !Sub "${Proyecto}-workgroup" }
+              - Sid: CatalogoSoloLectura
+                Effect: Allow
+                Action: [glue:GetDatabase, glue:GetTable, glue:GetTables, glue:GetPartition, glue:GetPartitions]
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:catalog"
+                  - Fn::Sub:
+                      - "arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:database/${Db}"
+                      - Db: { Fn::ImportValue: !Sub "${Proyecto}-glue-db" }
+                  - Fn::Sub:
+                      - "arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:table/${Db}/*"
+                      - Db: { Fn::ImportValue: !Sub "${Proyecto}-glue-db" }
+              - Effect: Allow
+                Action: [s3:GetBucketLocation, s3:ListBucket]
+                Resource: { Fn::ImportValue: !Sub "${Proyecto}-bucket-lago-arn" }
+              - Sid: LeerSoloCuratedYResultados
+                Effect: Allow
+                Action: s3:GetObject
+                Resource:
+                  - Fn::Sub:
+                      - "${BucketArn}/curated/*"
+                      - BucketArn: { Fn::ImportValue: !Sub "${Proyecto}-bucket-lago-arn" }
+                  - Fn::Sub:
+                      - "${BucketArn}/raw/resultados/*"
+                      - BucketArn: { Fn::ImportValue: !Sub "${Proyecto}-bucket-lago-arn" }
+              - Sid: SalidaDeAthena
+                Effect: Allow
+                Action: [s3:GetObject, s3:PutObject, s3:AbortMultipartUpload]
+                Resource:
+                  Fn::Sub:
+                    - "${BucketArn}/athena-results/*"
+                    - BucketArn: { Fn::ImportValue: !Sub "${Proyecto}-bucket-lago-arn" }
+              - Effect: Allow
+                Action: [kms:Decrypt, kms:GenerateDataKey]
+                Resource: { Fn::ImportValue: !Sub "${Proyecto}-kms-arn" }
+                Condition:
+                  StringEquals:
+                    kms:ViaService: !Sub "s3.${AWS::Region}.amazonaws.com"
+
+  FuncionResultados:
+    Type: AWS::Lambda::Function
+    DependsOn: LogResultados
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-resultados"
+      Runtime: python3.12
+      Architectures: [arm64]
+      Handler: app.handler
+      Role: !GetAtt RolResultados.Arn
+      Timeout: 28
+      MemorySize: 256
+      LoggingConfig:
+        LogGroup: !Ref LogResultados
+      Environment:
+        Variables:
+          GLUE_DB: { Fn::ImportValue: !Sub "${Proyecto}-glue-db" }
+          WORKGROUP: { Fn::ImportValue: !Sub "${Proyecto}-workgroup" }
+          GRUPO_PERMITIDO: analistas
+      Code:
+        S3Bucket: { Fn::ImportValue: !Sub "${Proyecto}-bucket-lago" }
+        S3Key: !Sub "despliegue/fase6/resultados-${HashResultados}.zip"
+
+  # ---------- API HTTP con JWT y CORS solo para la app ----------
+  ApiResultados:
+    Type: AWS::ApiGatewayV2::Api
+    Properties:
+      Name: !Sub "${AWS::StackName}-resultados"
+      ProtocolType: HTTP
+      CorsConfiguration:
+        AllowOrigins: !Ref OrigenesWeb
+        AllowMethods: [GET, POST, OPTIONS]
+        AllowHeaders: [authorization, content-type]
+        MaxAge: 600
+
+  Autorizador:
+    Type: AWS::ApiGatewayV2::Authorizer
+    Properties:
+      ApiId: !Ref ApiResultados
+      AuthorizerType: JWT
+      Name: cognito-web
+      IdentitySource:
+        - $request.header.Authorization
+      JwtConfiguration:
+        Audience:
+          - !Ref ClienteWeb
+        Issuer: !Sub
+          - "https://cognito-idp.${AWS::Region}.amazonaws.com/${Pool}"
+          - Pool: { Fn::ImportValue: !Sub "${Proyecto}-user-pool" }
+
+  Integracion:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref ApiResultados
+      IntegrationType: AWS_PROXY
+      IntegrationUri: !Sub "arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${FuncionResultados.Arn}/invocations"
+      PayloadFormatVersion: "2.0"
+      TimeoutInMillis: 29000
+
+  RutaResultados:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref ApiResultados
+      RouteKey: "GET /resultados/{consulta}"
+      AuthorizationType: JWT
+      AuthorizerId: !Ref Autorizador
+      Target: !Sub "integrations/${Integracion}"
+
+  Etapa:
+    Type: AWS::ApiGatewayV2::Stage
+    Properties:
+      ApiId: !Ref ApiResultados
+      StageName: $default
+      AutoDeploy: true
+      DefaultRouteSettings:
+        ThrottlingBurstLimit: 10
+        ThrottlingRateLimit: 5
+
+  PermisoApi:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref FuncionResultados
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub "arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${ApiResultados}/*/*"
+
+  # ---------- Portal del proveedor: crear expediente, subir a S3, enviar y consultar ----------
+  LogPortal:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${AWS::StackName}-portal"
+      RetentionInDays: 14
+
+  RolPortal:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: portal
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: logs:CreateLogStream
+                Resource: !GetAtt LogPortal.Arn
+              - Effect: Allow
+                Action: logs:PutLogEvents
+                Resource: !Sub "${LogPortal.Arn}:*"
+              - Effect: Allow
+                Action: [dynamodb:PutItem, dynamodb:GetItem, dynamodb:Query]
+                Resource: { Fn::ImportValue: !Sub "${Proyecto}-tabla-arn" }
+              - Sid: SoloExpedientesCrudos
+                Effect: Allow
+                Action: [s3:GetObject, s3:PutObject]
+                Resource:
+                  Fn::Sub:
+                    - "${BucketArn}/raw/expedientes/*"
+                    - BucketArn: { Fn::ImportValue: !Sub "${Proyecto}-bucket-lago-arn" }
+              - Effect: Allow
+                Action: [kms:Decrypt, kms:GenerateDataKey]
+                Resource: { Fn::ImportValue: !Sub "${Proyecto}-kms-arn" }
+                Condition:
+                  StringEquals:
+                    kms:ViaService:
+                      - !Sub "s3.${AWS::Region}.amazonaws.com"
+                      - !Sub "dynamodb.${AWS::Region}.amazonaws.com"
+
+  FuncionPortal:
+    Type: AWS::Lambda::Function
+    DependsOn: LogPortal
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-portal"
+      Runtime: python3.12
+      Architectures: [arm64]
+      Handler: app.handler
+      Role: !GetAtt RolPortal.Arn
+      Timeout: 10
+      MemorySize: 256
+      LoggingConfig:
+        LogGroup: !Ref LogPortal
+      Environment:
+        Variables:
+          LAGO_BUCKET: { Fn::ImportValue: !Sub "${Proyecto}-bucket-lago" }
+          TABLA: { Fn::ImportValue: !Sub "${Proyecto}-tabla" }
+      Code:
+        S3Bucket: { Fn::ImportValue: !Sub "${Proyecto}-bucket-lago" }
+        S3Key: !Sub "despliegue/fase6/portal-${HashPortal}.zip"
+
+  IntegracionPortal:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref ApiResultados
+      IntegrationType: AWS_PROXY
+      IntegrationUri: !Sub "arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${FuncionPortal.Arn}/invocations"
+      PayloadFormatVersion: "2.0"
+
+  RutaCrear:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref ApiResultados
+      RouteKey: "POST /expedientes"
+      AuthorizationType: JWT
+      AuthorizerId: !Ref Autorizador
+      Target: !Sub "integrations/${IntegracionPortal}"
+
+  RutaEnviar:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref ApiResultados
+      RouteKey: "POST /expedientes/{id}/enviar"
+      AuthorizationType: JWT
+      AuthorizerId: !Ref Autorizador
+      Target: !Sub "integrations/${IntegracionPortal}"
+
+  RutaConsultar:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref ApiResultados
+      RouteKey: "GET /expedientes/{id}"
+      AuthorizationType: JWT
+      AuthorizerId: !Ref Autorizador
+      Target: !Sub "integrations/${IntegracionPortal}"
+
+  PermisoPortal:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref FuncionPortal
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub "arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${ApiResultados}/*/*"
+
+Outputs:
+  ApiResultadosUrl:
+    Value: !Sub "https://${ApiResultados}.execute-api.${AWS::Region}.amazonaws.com"
+  UserPoolId:
+    Value: { Fn::ImportValue: !Sub "${Proyecto}-user-pool" }
+  ClienteWebId:
+    Value: !Ref ClienteWeb
+  Crawler:
+    Value: !Ref CrawlerResultados
